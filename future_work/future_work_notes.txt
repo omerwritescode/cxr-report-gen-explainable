@@ -1,0 +1,126 @@
+FUTURE WORK: RAD-DINO features + classifier prompts (v3)
+=========================================================
+
+This folder has an upgrade to the report generator that I designed but did not
+end up training. Everything here is untested on the real data. I only ran it
+end to end on a handful of dummy images to make sure the code works, so treat
+it as a starting point, not a result.
+
+
+Why I wanted this
+-----------------
+
+After evaluating the v2 model on Day 6, the overall numbers were decent for
+what it is (CheXbert micro-F1 of 0.478 across 14 findings, about 2.4x a
+blank-image baseline, so the model is clearly reading the X-ray). But the
+weaknesses were pretty specific:
+
+- Rare findings are basically never mentioned. Pneumothorax was predicted once
+  against 8 real cases, and lung lesion, fracture and pleural other all scored
+  zero F1. Macro-F1 was only 0.296.
+- Some findings are under-called (lung opacity, consolidation, enlarged
+  cardiomediastinum), while "No Finding" and cardiomegaly are over-called.
+- Word overlap (BLEU-4 0.069, ROUGE-L 0.224) trails published models, which
+  train on roughly 8x more data than my 33.6k reports.
+
+Two of the causes looked fixable:
+
+1. The image encoder. v2 uses a ResNet50 that started from ImageNet weights,
+   was trained on my 36k-image subset for classification, and only sees the
+   X-ray at 224x224. That is a big downscale from images around 2,500-3,000
+   pixels per side, and small things like a thin pneumothorax line or a
+   hairline fracture can almost disappear at that size. RAD-DINO (Microsoft,
+   MIT licence, research use) is a vision transformer pretrained specifically
+   on ~880k chest X-rays and works at 518x518, so it should give the decoder
+   much better image features.
+
+2. The decoder is never told directly which findings are present. Papers like
+   PromptMRG show that a plain classifier often beats report generators on
+   clinical accuracy, and that feeding the classifier's predictions into the
+   decoder as "prompt" tokens helps. So the idea was to train a small 14-finding
+   classifier on the RAD-DINO features and give its probabilities to the
+   decoder as 14 extra inputs.
+
+The plan was to test these one at a time so the effect of each is clear:
+  v2 (current)  ->  v3a (RAD-DINO only)  ->  v3b (RAD-DINO + classifier prompts)
+
+A third idea, downloading more MIMIC-CXR training images, never got a notebook,
+because I didn't have the disk space for it (MIMIC JPGs are about 1.5 MB each).
+
+
+What each file does
+-------------------
+
+raddino_report_model.py
+    Shared code the three notebooks import: loading images for RAD-DINO and
+    pooling its output to 101 tokens per image, the 14-finding classifier, a
+    dataset that reads pre-computed features instead of JPGs, the v3 report
+    model (same Bio_ClinicalBERT decoder as v2, optional prompt tokens), and
+    greedy / beam-search report generation.
+
+fw1_raddino_features_and_classifier.ipynb   (run once)
+    - Checks that none of my val/test images were in RAD-DINO's published
+      training list, so the test set stays fair.
+    - Runs every image through RAD-DINO once and saves the features to disk
+      (about 5.3 GB). Resumable if stopped.
+    - Re-reads the CheXpert labels with "uncertain" counted as positive, to
+      match how the Day 6 evaluation scores reports.
+    - Trains the finding classifier and saves its probabilities. For the
+      training set these are out-of-fold (5 folds grouped by patient), so the
+      decoder learns from realistic, imperfect predictions rather than ones the
+      classifier has memorised.
+    - Compares the new classifier's AUROC with my Day 3 ResNet50.
+
+fw2_train_report_generator_v3.ipynb   (run twice: RUN = "v3a", then "v3b")
+    Trains the report generator on the saved features, without prompts (v3a)
+    and with them (v3b). Same settings as v2 (learning rates, batch size 8,
+    192-token reports, bf16), plus early stopping. It resumes after
+    interruptions and logs every epoch to a CSV.
+
+fw3_evaluate_v3_vs_v2.ipynb
+    Evaluates v3a and v3b the same way as Day 6 (BLEU, ROUGE-L, CIDEr, CheXbert
+    clinical F1, shuffled-reference and blank-image baselines). A few things are
+    stricter than Day 6: the decoding method is picked on the validation set,
+    and paired bootstrap tests show whether differences between v2, v3a and v3b
+    are real or just noise. It also scores the classifier on its own, and v3b
+    with a blank image but real prompts, to see whether v3b actually reads the
+    image or just puts the classifier's output into words.
+
+
+Why I didn't run it
+-------------------
+
+Hardware and time, honestly. Everything in this project runs on my laptop
+(RTX 5050 laptop GPU with 8 GB of VRAM, 23.6 GB RAM). Training v2 took about
+32 minutes per epoch and almost 9 hours in total. Most of that time is the
+ClinicalBERT decoder itself, which v3 keeps, so swapping the encoder doesn't
+make training much faster. My estimate for the full v3 pipeline was:
+
+    fw1  feature extraction + classifier    ~30-60 min
+    fw2  v3a training                       ~4-7 h
+    fw2  v3b training                       ~4-7 h
+    fw3  evaluation                         ~1.5-3 h
+                                            -----------
+                                            ~10-18 h of GPU time
+
+That's a lot to put my laptop through for gains that weren't guaranteed, and
+I was short on time and disk space. So I decided to stop at v2, write up its
+results and limitations honestly, and leave this here for when I have access
+to better hardware.
+
+
+If you want to run it
+---------------------
+
+- You need credentialed PhysioNet access to MIMIC-CXR-JPG. The data, the saved
+  features and any trained weights can't be shared, so none of them are in
+  this repo.
+- Move the files to the project root first. They use the same relative paths
+  as the main notebooks (report_v2_*.csv, report_tokenizer_v2/, best_model.pth,
+  day6_results.csv, ...).
+- Run order: fw1 -> fw2 with RUN = "v3a" -> fw2 with RUN = "v3b" -> fw3.
+- Packages on top of the main project: nltk, rouge-score, pycocoevalcap,
+  scikit-learn. RAD-DINO and the CheXbert labeller weights download
+  automatically on the first run.
+- A GPU with more memory would also make it worth trying a higher image
+  resolution or unfreezing part of the encoder. Both are out of reach on 8 GB.
